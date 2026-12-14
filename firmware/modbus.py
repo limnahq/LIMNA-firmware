@@ -82,6 +82,51 @@ def parse_write_reply(request, reply):
         raise ModbusError("svaret ar inte ett eko av fragan")
 
 
+def find_reply(received, request, reply_len):
+    """Pick the sensor's reply out of everything the UART received.
+
+    Measured on the real bus 2026-12-09: a few stray bytes arrive in front of
+    the reply, mostly the tail of our own request echoed back while the
+    RS485 module turns around. Taking the first bytes as the reply then fails
+    even though the sensor answered correctly. So look for a frame that
+    starts with the sensor's address and has a valid CRC, wherever it is.
+
+    Returns the frame, or None if no valid frame is in `received` yet.
+    """
+    unit, function = request[0], request[1]
+    for start in range(len(received)):
+        if received[start] != unit:
+            continue
+        # A normal reply, or an exception reply (function code + 0x80, 5 bytes)
+        for length in (reply_len, 5):
+            frame = received[start:start + length]
+            if len(frame) < length or len(frame) < 5:
+                continue
+            if length == 5 and frame[1] != function | 0x80:
+                continue
+            if length == reply_len and frame[1] != function:
+                continue
+            if crc16(frame[:-2]) == frame[-2] | (frame[-1] << 8):
+                return bytes(frame)
+    return None
+
+
+def reply_start(received, request):
+    """What is left once the stray bytes are taken away, or b"" for noise only.
+
+    Used when no valid frame came in time. If something starts with the
+    sensor's address and the right function code, a sensor did answer but
+    the reply was damaged: hand it on so the error says why. If not, it was
+    only noise and the sensor is counted as silent.
+    """
+    unit, function = request[0], request[1]
+    for start in range(len(received) - 1):
+        if received[start] == unit and received[start + 1] in (
+                function, function | 0x80):
+            return bytes(received[start:])
+    return b""
+
+
 class RTUBus:
     """The real bus: UART1 plus the RS485 module's RSE pin.
 
@@ -120,16 +165,20 @@ class RTUBus:
         self.uart.flush()                      # wait until it is all sent
         self.de.value(0)
         self.re.value(0)
-        reply = b""
+        # Keep reading until a valid reply turns up or time runs out. Stray
+        # bytes in front of the reply are skipped, see find_reply().
+        received = b""
         start = time.ticks_ms()
-        while len(reply) < reply_len:
-            if time.ticks_diff(time.ticks_ms(), start) > self.timeout_ms:
-                break
+        while time.ticks_diff(time.ticks_ms(), start) <= self.timeout_ms:
             chunk = self.uart.read()
             if chunk:
-                reply += chunk
+                received += chunk
+                reply = find_reply(received, frame, reply_len)
+                if reply:
+                    return reply
             else:
                 time.sleep_ms(5)
+        reply = reply_start(received, frame)
         if not reply:
             raise OSError("svarar inte")
         return reply

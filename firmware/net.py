@@ -19,6 +19,11 @@ def wifi(cfg, timeout_s=15):
     """Connect if not already connected. Returns True when connected."""
     import network
     w = network.WLAN(network.STA_IF)
+    if not w.isconnected() and cfg.get("hostname"):
+        try:
+            network.hostname(cfg["hostname"])   # gives <hostname>.local
+        except Exception:
+            pass
     w.active(True)
     if w.isconnected():
         return True

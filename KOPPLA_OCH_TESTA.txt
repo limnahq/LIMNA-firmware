@@ -1,0 +1,233 @@
+LIMNA - KOPPLA IN OCH TESTA, STEG FÖR STEG
+==========================================
+
+Följ stegen i ordning. Gå inte vidare förrän kontrollen stämmer.
+Läget 2026-11-30: MicroPython och LIMNA-koden ligger på ESP32-kortet.
+WiFi är inte inställt och inga givare är provade.
+
+
+DEL 0 - FÖRBERED
+----------------
+[ ] Framme: ESP32, RS485-kort, båda givarna, 12 V-aggregat,
+    kopplingsplintar, USB-kabel, multimeter, mobil med hotspot.
+[ ] pH-givaren: en ny eller uttorkad elektrod ska ligga 24 h i 3 M KCl.
+[ ] Buffertlösning pH 4,00 och 7,00 samt ett glas vatten.
+[ ] Multimeter på löst, strömlöst RS485-kort:
+      RSE ska ha kontakt med ben 2 och ben 3 på SP3485-chippet.
+      Har den inte det: stanna och kontrollera kortets manual.
+      Mät A mot B: visar det ca 120 ohm finns motståndet redan på
+      kortet, och det egna kan utelämnas.
+      UPPMÄTT 2026-12-09: kortet har inbyggt 120 ohm. Inget eget motstånd.
+
+
+DEL 1 - KOPPLA (12 V AV, USB URDRAGEN)
+--------------------------------------
+OBS: 12 V får aldrig nå ESP32 eller RS485-kortets VCC, A eller B.
+Arbeta aldrig på nätsidan med spänning på. Har aggregatet en
+jordklämma (PE) ska skyddsjord anslutas.
+
+[x] ESP32 till RS485-kortet
+      GPIO 17  ->  DI
+      GPIO 18  ->  RO
+      GPIO 16  ->  RSE
+      GPIO 15  ->  inget
+      3V3      ->  VCC
+[x] GND i plint W-2: 12 V-aggregatets minus, RS485-kortets GND, ESP32 GND,
+    svart från båda givarna.
+[x] 12 V i plint W-1: aggregatets plus.
+    Vänta med de röda ledarna från givarna.
+[x] RS485-kortets A till W-3 och B till W-4.
+[x] Grumlighetsgivaren: BLÅ till W-3 (A), VIT till W-4 (B).
+[x] pH-givarens GUL och VIT: lämna urkopplade och isolera ändarna.
+[x] 120 ohm mellan W-3 och W-4: behövs inte, sitter redan på kortet
+    (uppmätt 2026-12-09).
+[x] Givarnas ledare har olika färg på A. Koppla efter funktion.
+
+
+DEL 2 - SPÄNNING
+----------------
+[x] Slå på 12 V. Mät W-1 mot W-2: 12 V eller strax över, rätt polaritet.
+    Grumlighetsgivaren kräver minst 12 V.
+    UPPMÄTT 2026-12-09: 12 V mellan W-1 och W-2.
+[x] Mät W-3 och W-4 mot W-2: ingen 12 V där.  (uppmätt 2026-12-09, ok)
+[x] Slå av 12 V. Koppla röd från båda givarna till W-1.
+    2026-12-09: bara grumlighetsgivarens röda inkopplad. pH-givarens
+    röda kopplas till W-1 i del 5, med 12 V av.
+[x] Sätt i USB-kabeln. Mät RS485-kortets VCC mot GND: ca 3,3 V.  (uppmätt 2026-12-09: 3,3 V)
+[ ] Slå på 12 V.
+    Värme, lukt eller rök: bryt 12 V och dra ur USB direkt.
+
+
+DEL 3 - STARTA VERKTYGET
+------------------------
+Öppna PowerShell i projektmappen (den som innehåller mappen laptop):
+
+    cd laptop
+    $py = "..\.venv\Scripts\python.exe"
+    & $py kortet.py port
+
+[x] Porten visas, t.ex. COM4.  (2026-12-09: COM4)
+    Hittas inget kort: byt USB-kabel eller USB-uttag på kortet.
+    På Mac: använd python3 i stället för & $py.
+
+
+DEL 4 - GRUMLIGHETSGIVAREN ENSAM
+--------------------------------
+    & $py kortet.py scan
+
+[x] Adress 1 ELLER 50 visar "ok". Resten är "tyst".  (2026-12-09: 50 ok, 1 och 2 tyst)
+      "tyst" överallt: kontrollera 12 V, GND, prova att byta A och B.
+      "fel": störningar eller fel givare. Kontrollera RO, DI, RSE,
+      gemensam GND, och att pH-givarens A och B är urkopplade.
+[x] Skriv upp fabriksadressen här: 50   (manualen säger både 1 och 50)
+
+    & $py kortet.py adress
+
+[x] Svara "ja" när verktyget frågar.
+[x] Det ska stå "Klart. Givaren star pa adress 2."
+    (2026-12-09: kontrollerat med scan, 2 ok, 1 och 50 tysta)
+    "Inte bekraftat": bryt 12 V, slå på igen, kör scan.
+
+
+DEL 5 - BÅDA GIVARNA
+--------------------
+[x] Bryt 12 V. Koppla pH-givarens GUL till W-3 (A) och VIT till W-4 (B).
+    Koppla även pH-givarens RÖD till W-1 om den inte redan sitter där.
+[x] Ta av pH-givarens skydd. Sätt båda givarna i vatten.
+[x] Slå på 12 V och vänta minst 30 sekunder.
+
+    & $py kortet.py las
+
+[x] pH, ORP, grumlighet och temperatur visas i tio omgångar.
+    Inget "no_response".
+    2026-12-09, kallt kranvatten: pH 8,1, ORP 165 mV, grumlighet 4 NTU
+    (408 NTU när givaren stod mot botten: håll minst 10 cm från botten
+    och 5 cm från väggar).
+[ ] Temperaturen är rimlig. Andra talet (spridningen) högst 0,8 grader
+    när båda givarna har stått i samma vatten en stund.
+    2026-12-09: EJ OK. Spridning 6,1–6,5 grader. Grumlighetsgivaren 14 °C,
+    pH-givaren 20,5 °C och den rörde sig knappt när den kom i kallt vatten.
+    Offset-registret 0x0021 är 0. Kontrollera med en vanlig termometer.
+[ ] pH-givaren i buffert 4,00 och sedan 7,00. Skölj emellan.
+      Visade vid 4,00: ______    Visade vid 7,00: ______
+[ ] Rör upp vattnet: grumligheten ska stiga.
+    Svarar ingen trots att del 4 fungerade: bryt 12 V och koppla ur
+    pH-givarens A och B igen. Svarar grumlighetsgivaren då, kontrollera
+    pH-givarens ledare.
+
+
+DEL 6 - WIFI OCH HELA PROGRAMMET
+--------------------------------
+[x] Starta mobilens hotspot på 2,4 GHz (iPhone: Maximera kompatibilitet).
+    Nät med WPA2-Enterprise, t.ex. skolans, fungerar inte.
+
+    & $py kortet.py config
+
+[x] Skriv nätets namn och lösenord. Tryck Enter på MQTT-frågan.
+    Mätintervall: Enter = 60 s. Under 30 s sänks uppvärmningen till 2 s.
+    Lösenordet sparas bara på kortet.
+
+    & $py kortet.py logg
+
+[ ] "Buss          rtu"  (syns bara vid start, kan hinna passera)
+[x] "[wifi]     ansluten" och "[klocka]   stalld via NTP"
+[ ] "MATNING" med rätt UTC-tid, sedan 30 s uppvärmning och värden.
+[x] "[sandning] avbruten" är väntat utan mottagare. Data sparas på kortet.
+[ ] Låt det gå minst 10 minuter. En ny mätning ungefär varje minut.
+    Avsluta utskriften med Ctrl-] eller Ctrl-X.
+
+    "batt" är alltid 13,1 V tills vidare. Det är inte uppmätt.
+
+WEBBSIDAN I MOBILEN
+[x] Mobilen är hotspoten. Öppna i mobilens webbläsare:
+
+        http://172.20.10.8      (kortets IP, 2026-12-09)
+        http://limna.local      (fungerar på de flesta mobiler)
+
+    Skriv http:// först. IP-adressen kan bli en annan om kortet ansluter
+    på nytt: den står på raden "[wifi]     ansluten, ip ..." i loggen.
+[x] Sidan visar de 5 senaste mätningarna med tid och laddas om själv.
+    2026-12-09: fungerar i mobilen, med kortet på powerbank.
+
+    2026-12-09: kortet ansluten till hotspoten "Egons iphone", mätning
+    var 10:e sekund, uppvärmning 2 s.
+
+
+DEL 7 - PROVA FEL
+-----------------
+Bryt alltid 12 V innan något kopplas om.
+
+[ ] Koppla ur grumlighetsgivarens A och B: pH och ORP ska fortsätta
+    komma, och grumligheten visa "no_response" (krav EL-03).
+[ ] Koppla in den igen: värdet kommer tillbaka.
+[ ] Dra ur USB och sätt i igen: kortet startar mätningen själv.
+[ ] Stäng av hotspoten efter start: mätningen fortsätter och sparas.
+
+
+DEL 8 - SKRIV UPP
+-----------------
+[ ] Grumlighetsgivarens fabriksadress (del 4).
+[ ] Uppvärmningstid: slå på 12 V, läs direkt, och se när värdena slutar
+    röra sig. "las" läser bara ungefär var annan sekund, så räkna det
+    som ett första mått.
+      pH: ______ s   ORP: ______ s   grumlighet: ______ s
+[ ] Ström vid 12 V:  pH-givaren: ______ mA   grumlighet: ______ mA
+[ ] Ändra inte profilen förrän värdena är kontrollerade. Skriv in dem med
+    källan "uppmatt" i delad/sensor_profiles.py.
+
+
+DEL 9 - AVSLUTA
+---------------
+[ ] Bryt 12 V, dra sedan ur USB.
+[ ] Skölj pH-givaren och förvara den med skyddet på, i 3 M KCl.
+    Den förstörs av att torka ut.
+[ ] Torka grumlighetsgivarens mätfönster med mjuk trasa.
+
+
+NATTMÄTNING UTAN NÄTVERK (offline)
+----------------------------------
+Kortet mäter var 5:e minut på powerbank och sparar allt på kortet.
+Ingen mobil eller dator behövs under natten.
+
+FÖRE:
+[ ] Kaffet SVALARE ÄN 50 °C innan givarna sätts i. Grumlighetsgivaren
+    tål 0–50 °C, pH-givaren 0–80 °C.
+[ ] Grumlighetsgivaren minst 10 cm från botten och 5 cm från väggar.
+    Svart kaffe är troligen för mörkt: räkna med 1000 NTU "out_of_range".
+[ ] 12 V-aggregatet på hela natten. Powerbanken driver bara ESP32.
+[ ] Kortet i datorn. Kör:
+
+    & $py kortet.py natt
+
+[ ] Enter på intervallfrågan (= 300 s). Det som redan ligger på kortet
+    sparas först som CSV, svara "ja" när det ska raderas.
+[ ] När det står "DRA UR USB-KABELN NU": dra ur och sätt DIREKT i
+    powerbanken. Datorn noterar tiden, den behövs för att räkna ut
+    mätningarnas klockslag i morgon.
+[ ] Lampan på kortet blinkar rött-grönt-blått = programmet går.
+    Vissa powerbanker stänger av vid låg ström. Har den ett läge för
+    låg ström (ofta: håll inne knappen), använd det.
+
+EFTER:
+[ ] Flytta kortet till datorn och kör:
+
+    & $py kortet.py hamta
+
+[ ] Filen hamnar i Dokument\LIMNA-data\limna-<datum>-<tid>.csv och öppnas
+    i Excel. Tiden är svensk normaltid (UTC+1).
+[ ] "fick ingen tid" = kortet har tappat strömmen under natten. Mätningar
+    efter omstarten går inte att tidsätta. De som kommer när kortet sitter
+    i datorn i morgon räknas också dit, det är väntat.
+[ ] Skölj båda givarna i rent vatten. Kaffets oljor fastnar på pH-
+    elektroden och grumlighetsgivarens fönster. pH-givaren i KCl.
+[ ] Tillbaka till vanligt läge med WiFi: kör "config" igen.
+
+RESULTAT 2026-12-09/10, kaffe, kortet på USB-laddare
+    Powerbanken stängde av efter ca 1 min (för låg ström). USB-laddare
+    fungerade hela natten: 192 mätningar 18:53–10:48, inga luckor, inga fel.
+    pH 5,09–5,18 stabilt. ORP 13 -> 70 mV. Grumlighet 154 -> 51 NTU (sjönk
+    hela natten, troligen partiklar som sjunker). Temp 36,8 -> 13,6 °C.
+    Temp-skillnaden låg kvar på ca 6 °C även när kaffet hade svalnat helt:
+    en av termometrarna visar ca 6 °C fel, troligen pH-givarens (samma sak
+    syntes i kallt kranvatten). Kontrollera mot vanlig termometer.
+    Fil: Dokument\LIMNA-data\limna-20261210-105315.csv

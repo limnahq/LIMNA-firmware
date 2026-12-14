@@ -89,6 +89,72 @@ class ManualFrames(unittest.TestCase):
             modbus.parse_read_reply(1, frame + bytes([crc & 0xFF, crc >> 8]), 1)
 
 
+class StrayBytes(unittest.TestCase):
+    """Byte for byte what the real bus delivered on 2026-12-09, with only the
+    turbidity sensor connected, at its factory address 50."""
+
+    def test_reply_found_behind_stray_bytes(self):
+        request = modbus.read_frame(50, 0x0101)
+        for received in ("1A 01 01 00 32 03 02 27 14 A7 BF",
+                         "F5 32 03 02 27 14 A7 BF",
+                         "32 03 02 27 14 A7 BF"):
+            reply = modbus.find_reply(hexbytes(received), request, 7)
+            self.assertEqual(modbus.parse_read_reply(50, reply, 1), [10004])
+
+    def test_reply_not_complete_yet(self):
+        request = modbus.read_frame(50, 0x0101)
+        self.assertIsNone(modbus.find_reply(hexbytes("1A 01 01 00 32 03 02"),
+                                            request, 7))
+
+    def test_noise_on_an_empty_address_is_silence(self):
+        # Addresses 1 and 2 had no sensor, only echoes of the request.
+        for unit, received in ((1, "34 01 00"), (1, "05 01 00 01 D4"),
+                               (2, "01 00"), (2, "68 00")):
+            request = modbus.read_frame(unit, 0x0101)
+            self.assertIsNone(modbus.find_reply(hexbytes(received), request, 7))
+            self.assertEqual(modbus.reply_start(hexbytes(received), request),
+                             b"")
+
+    def test_damaged_reply_is_still_an_error(self):
+        request = modbus.read_frame(50, 0x0101)
+        damaged = hexbytes("F5 32 03 02 27 14 A7 00")
+        self.assertIsNone(modbus.find_reply(damaged, request, 7))
+        with self.assertRaises(modbus.ModbusError):
+            modbus.parse_read_reply(50, modbus.reply_start(damaged, request), 1)
+
+    def test_exception_reply_found_behind_stray_bytes(self):
+        request = modbus.read_frame(1, 0x0101)
+        frame = bytes([1, 0x83, 0x02])
+        crc = modbus.crc16(frame)
+        received = bytes([0x34]) + frame + bytes([crc & 0xFF, crc >> 8])
+        with self.assertRaises(modbus.ModbusError):
+            modbus.parse_read_reply(1, modbus.find_reply(received, request, 7), 1)
+
+
+class WebPage(unittest.TestCase):
+    def test_page_shows_values_time_and_faults(self):
+        import web
+        rows = [{"t": "2026-12-09T13:05:42+00:00", "ph": 8.1, "orp": 165.0,
+                 "turb": 4.1, "temp": 14.0, "temp_d": 6.3,
+                 "fel": {"turb": "brusig"}}]
+        page = web.render(rows, {"utc_offset_h": 1, "buoy_name": "Test"}, 10)
+        for text in ("14:05:42", "8.1", "165.0", "4.1", "brusig", "6.3",
+                     'content="10"'):
+            self.assertIn(text, page)
+
+    def test_only_the_latest_are_kept(self):
+        import web
+        page = web.WebPage.__new__(web.WebPage)   # no socket on the laptop
+        page.rows, page.keep = [], 5
+        for i in range(8):
+            page.add({"t": str(i)})
+        self.assertEqual([r["t"] for r in page.rows], ["7", "6", "5", "4", "3"])
+
+    def test_empty_page(self):
+        import web
+        self.assertIn("Inga m&auml;tningar", web.render([], {}, 10))
+
+
 class Decoding(unittest.TestCase):
     def test_negative_orp(self):
         self.assertEqual(measure.decode(0xFF83, 10, True), -12.5)

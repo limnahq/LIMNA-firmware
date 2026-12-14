@@ -11,6 +11,8 @@ LIMNA - everything the laptop does with the ESP32 board, over its USB cable.
     python kortet.py adress     move the turbidity probe to its address
     python kortet.py las        read both sensors, no WiFi needed
     python kortet.py logg       restart the board and show what it prints
+    python kortet.py natt       offline mode: measure every N s, store only
+    python kortet.py hamta      fetch the stored measurements as a CSV file
 
 Run them in that order the first time. Nothing on the board is changed by
 port, backup, scan, las or logg -- except that they interrupt or restart the
@@ -95,6 +97,19 @@ for _ in range(10):
                                sp.temp_primary_unit(profile)))
     print()
     time.sleep(2)
+"""
+
+# Every stored measurement, then the board's clock, read last so that it is
+# as close as possible to the laptop's clock read right after.
+BOARD_FETCH = """
+import os, time
+for name in sorted(os.listdir("matningar")):
+    if name.endswith(".jsonl"):
+        with open("matningar/" + name) as fh:
+            for line in fh:
+                if line.strip():
+                    print("RAD", line.strip())
+print("KLOCKA", "%04d-%02d-%02dT%02d:%02d:%02d" % time.gmtime()[:6])
 """
 
 
@@ -238,15 +253,25 @@ def cmd_config():
     ssid = input("Natets namn: ").strip()
     password = getpass.getpass("Losenord (syns inte): ")
     host = input("MQTT-mottagarens IP (Enter = ingen, data buffras): ").strip()
+    interval = input("Matintervall i sekunder (Enter = 60): ").strip()
+    interval = int(interval) if interval else 60
     config = {
         "buoy_id": "LIMNA-ESP32", "buoy_name": "ESP32 testkort",
         "bus": "rtu",
+        "measure_interval_s": interval,
         "wifi": {"ssid": ssid, "password": password},
         # Without a receiver the board is pointed at itself: the send fails at
         # once and the measurement stays in the buffer.
         "mqtt": {"host": host or "127.0.0.1", "port": 1883,
                  "topic": "limna/LIMNA-ESP32/measurements"},
     }
+    if interval < 30:
+        # The 30 s warm-up does not fit in a shorter interval. That is only
+        # honest while the sensors have power all the time, which they do
+        # until the rail MOSFET is fitted (step 4).
+        config["warmup_s"] = 2
+        print("OBS: uppvarmningen sanks fran 30 till 2 s. Det gar bara sa "
+              "lange givarna har 12 V hela tiden, som nu utan MOSFET.")
     folder = tempfile.mkdtemp()
     path = os.path.join(folder, "config.json")
     try:
@@ -292,6 +317,157 @@ def cmd_las():
     on_board(BOARD_READ)
 
 
+START_FILE = os.path.join(os.path.expanduser("~"), "Documents", "LIMNA-data",
+                          "natt-start.json")
+
+
+def fix_times(rows, start):
+    """Give offline measurements their real time. Returns (rows, lost).
+
+    Offline, the board sets its clock to 2000-01-01 00:00:00 at power-on, and
+    `start` is the real time of that power-on, noted by "natt" when the USB
+    cable was pulled. So 2000-01-01 + X becomes start + X.
+
+    That holds only until the board loses power. If it restarted in the night
+    (a powerbank that switched off, or the move to the laptop in the morning),
+    its clock started again from 2000 and the times jump backwards. Rows after
+    the first such jump cannot be placed: they get no time, and `lost` says
+    how many. Rows that already have a real time (year 2025 or later) are kept.
+    """
+    from datetime import datetime, timezone
+    zero = datetime(2000, 1, 1, tzinfo=timezone.utc)
+    lost, previous, restarted = 0, None, False
+    for r in rows:
+        t = r["_t"]
+        if t.year >= 2025:
+            continue
+        if previous is not None and t < previous:
+            restarted = True
+        previous = t
+        if restarted or start is None:
+            r["_t"] = None
+            lost += 1
+        else:
+            r["_t"] = start + (t - zero)
+    return rows, lost
+
+
+def parse_time(text):
+    from datetime import datetime, timezone
+    return datetime.strptime(text[:19], "%Y-%m-%dT%H:%M:%S").replace(
+        tzinfo=timezone.utc)
+
+
+def write_csv(rows, path, utc_offset_h=1):
+    """Semicolons and decimal commas, so a Swedish Excel opens it as is."""
+    from datetime import timedelta
+    fields = ("ph", "orp", "turb", "temp", "temp_d")
+
+    def number(v):
+        return "" if v is None else str(v).replace(".", ",")
+
+    with open(path, "w", encoding="utf-8-sig") as fh:
+        fh.write("tid (UTC%+d);ph;orp_mV;grumlighet_NTU;temp_C;"
+                 "temp_skillnad_C;fel\n" % utc_offset_h)
+        for r in rows:
+            t = r["_t"]
+            when = ("okand (kortet startade om)" if t is None else
+                    (t + timedelta(hours=utc_offset_h)).strftime(
+                        "%Y-%m-%d %H:%M:%S"))
+            fel = " ".join("%s=%s" % kv for kv in sorted(r.get("fel", {}).items()))
+            fh.write(";".join([when] + [number(r.get(f)) for f in fields]
+                              + [fel]) + "\n")
+
+
+def cmd_hamta():
+    from datetime import datetime, timezone
+    print("Hamtar matningarna. Programmet pa kortet stannar, men kortet "
+          "startar inte om.")
+    text = on_board(BOARD_FETCH, capture=True)
+    rows = []
+    for line in text.splitlines():
+        if line.startswith("RAD "):
+            try:
+                r = json.loads(line[4:])
+                r["_t"] = parse_time(r["t"])
+                rows.append(r)
+            except (ValueError, KeyError):
+                print("Hoppar over en trasig rad:", line[:80])
+    if "KLOCKA" not in text:
+        raise SystemExit("Kortet svarade inte som vantat:\n" + text)
+    start = None
+    if os.path.exists(START_FILE):
+        with open(START_FILE, encoding="utf-8") as fh:
+            start = datetime.fromisoformat(json.load(fh)["start_utc"])
+        print("Nattens start:", start.strftime("%Y-%m-%d %H:%M:%S"), "UTC")
+    rows, lost = fix_times(rows, start)
+    folder = os.path.join(os.path.expanduser("~"), "Documents", "LIMNA-data")
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, time.strftime("limna-%Y%m%d-%H%M%S.csv"))
+    write_csv(rows, path)
+    print("%d matningar sparade i %s" % (len(rows), path))
+    timed = [r["_t"] for r in rows if r["_t"] is not None]
+    if timed:
+        print("Fran %s till %s (UTC)" % (min(timed).strftime("%Y-%m-%d %H:%M"),
+                                         max(timed).strftime("%Y-%m-%d %H:%M")))
+    if lost:
+        print("OBS: %d matningar fick ingen tid. Kortet har tappat strommen "
+              "och startat om, och de kom efter omstarten." % lost)
+    print("Kortet star stilla nu. Starta det igen med 'logg' eller genom att "
+          "dra ur och satta i stromen.")
+
+
+BOARD_CLEAR = """
+import os
+for name in os.listdir("matningar"):
+    os.remove("matningar/" + name)
+print("RENSAD")
+"""
+
+
+def cmd_natt():
+    """Offline mode: no network, measure every N seconds, store on the board."""
+    answer = input("Matintervall i sekunder (Enter = 300, alltsa 5 minuter): ")
+    interval = int(answer.strip()) if answer.strip() else 300
+    print("\nForst sparas det som redan ligger pa kortet, sa att nattens "
+          "matningar borjar i en tom buffert.")
+    cmd_hamta()
+    confirm("\nMatningarna pa kortet raderas nu (de ar sparade i filen ovan).",
+            "ja")
+    on_board(BOARD_CLEAR, capture=True)
+    config = {
+        "buoy_id": "LIMNA-ESP32", "buoy_name": "ESP32 testkort",
+        "bus": "rtu", "offline": True,
+        "measure_interval_s": interval,
+        "warmup_s": min(30, max(2, interval - 10)),
+    }
+    folder = tempfile.mkdtemp()
+    path = os.path.join(folder, "config.json")
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(config, fh)
+        mpremote("cp", path, ":config.json")
+    finally:
+        os.remove(path)
+        os.rmdir(folder)
+    from datetime import datetime, timezone
+    print("\nNattlaget ar installt: matning var %d s, inget natverk." % interval)
+    print("\nDRA UR USB-KABELN NU och satt den DIREKT i powerbanken.")
+    print("Tiden noteras nar datorn marker att kortet ar borta.")
+    while True:
+        from serial.tools import list_ports
+        if not [p for p in list_ports.comports() if p.vid == 0x303A]:
+            break
+        time.sleep(0.2)
+    start = datetime.now(timezone.utc)
+    os.makedirs(os.path.dirname(START_FILE), exist_ok=True)
+    with open(START_FILE, "w", encoding="utf-8") as fh:
+        json.dump({"start_utc": start.isoformat()}, fh)
+    print("Start noterad: %s UTC. Satt i powerbanken nu." %
+          start.strftime("%H:%M:%S"))
+    print("\nI morgon: koppla in i datorn och kor 'hamta'.")
+
+
 def cmd_logg():
     print("Ctrl-] eller Ctrl-X avslutar.")
     mpremote("reset")
@@ -301,7 +477,8 @@ def cmd_logg():
 
 COMMANDS = {"port": cmd_port, "backup": cmd_backup, "flash": cmd_flash,
             "kopiera": cmd_kopiera, "config": cmd_config, "scan": cmd_scan,
-            "adress": cmd_adress, "las": cmd_las, "logg": cmd_logg}
+            "adress": cmd_adress, "las": cmd_las, "logg": cmd_logg,
+            "natt": cmd_natt, "hamta": cmd_hamta}
 
 
 def main():
