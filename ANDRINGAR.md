@@ -1,5 +1,48 @@
 # Ändringar och läge
 
+## 2026-12-16 — realtidsklocka DS3231 (steg 3)
+
+- Ny `firmware/ds3231.py`. DS3231 sitter på I2C 0x68 (SDA 8, SCL 9) och SQW på GPIO 4, och har ett eget knappcellsbatteri.
+- Vid start ställs ESP32:ns klocka från DS3231, så tidsstämplarna stämmer utan WiFi och efter strömavbrott. Har DS3231 tappat tiden (OSF-flaggan) väntar kortet på NTP som förut.
+- När NTP svarar skrivs tiden till DS3231, vid start och sedan en gång per dygn. DS3231 går i UTC.
+- Larm på SQW (väckning ur djupsömn, steg 4) finns som funktioner men anropas inte än.
+- `main.py`: ny nyckel `"ds3231"` i DEFAULTS. Makefile och därmed `kortet.py wifi` laddar upp den nya filen. 5 nya tester, 34 totalt.
+
+## 2026-12-16 — bojens strömförbrukning i mätdatan (uppgift 10)
+
+**Kort sagt:** varje mätning får tre nya fält från strömmätaren INA260 på
+12 V-matningen: `v` (spänning, V), `ma_vila` (ström medan kortet väntade, mA)
+och `ma` (ström under mätningen, givarna varma, mA). Varje värde är ett
+medel av fem avläsningar under en halv sekund, eftersom WiFi ger korta toppar.
+Telegraf sparar fälten utan ändring. Dashboarden visar dem inte än.
+
+Handmätt 2026-12-16 utan USB: 12,1 V, ca 57 mA i vila, toppar 93 mA (#165).
+
+`batt` är oförändrad, ett fast tal ur config. INA260:s spänning är matningen,
+som i labbet är ett nätaggregat och inte ett batteri. Att låta `batt` ta den
+skulle ge larm för lågt batteri (under 12,4 V) i varje cykel.
+
+| Fil | Ändring | Påverkar körningen? |
+|---|---|---|
+| `firmware/power.py` | **Ny.** Läser INA260, räknar om registren, lägger fälten i nyttolasten | Ja |
+| `firmware/main.py` | Läser strömmen före cykeln (vila) och efter uppvärmningen (mätning) | Ja |
+| `firmware/web.py` | Spänning och ström på webbsidan | Ja |
+| `firmware/test_firmware.py` | Tester för omräkningen och fälten | Nej |
+| `Makefile` | `power.py` i fillistan | Ja |
+
+## 2026-12-16 — ny kod över WiFi (WebREPL)
+
+**Kort sagt:** efter `kortet.py webrepl` en gång med kabeln skickas ny
+firmware över WiFi med `kortet.py wifi`. Lösenordet ligger bara på kortet.
+WebREPL är okrypterat och är tänkt för prototypen på vår egen hotspot.
+
+| Fil | Ändring | Påverkar körningen? |
+|---|---|---|
+| `firmware/boot.py` | **Ny.** Ansluter WiFi och startar WebREPL före `main.py`, om `webrepl_cfg.py` finns på kortet | Ja, kopierad till kortet |
+| `Makefile` | `boot.py` med i fillistan för `make esp32` och `kortet.py kopiera` | Ja |
+| `laptop/kortet.py` | Nya `webrepl` och `wifi`, bara standardbiblioteket | Nej, fristående |
+| `firmware/README.md` | Avsnittet "Uppdatera över WiFi" | Nej |
+
 ## 2026-12-09 — nattläge utan nätverk
 
 **Kort sagt:** `kortet.py natt` ställer kortet i offlineläge: mätning var N:e

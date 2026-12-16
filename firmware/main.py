@@ -16,7 +16,10 @@ laptop/poller.py is the reference for every rule here.
 NOT YET IN THIS VERSION (later steps in firmware/README.md):
     deep sleep and RTC memory   step 4 -- the board stays awake for now
     battery ADC, MOSFET, WDT    step 4 -- batt is a fixed number from config
+                                (the INA260 in power.py measures the supply
+                                 voltage and current: v, ma_vila, ma)
     stuck-value check           needs RTC memory to survive deep sleep
+    DS3231 alarm wake-up        step 4 -- ds3231.py can set it, nothing does
     eco mode (F-02)             follows with the battery ADC
 
 Stop it from the laptop with Ctrl+C (mpremote does this when it connects).
@@ -31,6 +34,8 @@ from buffer import Buffer
 import measure
 import net
 from led import Led
+from power import PowerMonitor, add_to_payload
+from ds3231 import DS3231
 
 DEFAULTS = {
     "buoy_id": "LIMNA-ESP32",
@@ -44,6 +49,11 @@ DEFAULTS = {
     "battery_v": 13.1,                 # no ADC yet (step 4)
     "utc_offset_h": 1,                 # only the simulated pond's daylight
     "pins": {"uart": 1, "tx": 17, "rx": 18, "de": 16, "re": 15},
+    # INA260 power monitor on the 12 V supply (task 10). null turns it off.
+    "ina260": {"sda": 8, "scl": 9},
+    # DS3231 real-time clock on the same I2C bus, SQW alarm on GPIO 4
+    # (step 3). Keeps the time without network. null turns it off.
+    "ds3231": {"sda": 8, "scl": 9, "sqw": 4},
     "led": True,                       # colour cycle while waiting
     "web": True,                       # test page for a phone, see web.py
     # No network at all: measure and store only, with the clock counted from
@@ -79,9 +89,14 @@ def make_bus(cfg, profile, specs, temps):
     return FakeBus(profile, specs, temps, utc_offset_h=cfg["utc_offset_h"])
 
 
-def measure_cycle(cfg, bus, specs, temps, primary):
-    """One measurement: power, warm-up, read, cut. Returns the payload or None."""
+def measure_cycle(cfg, bus, specs, temps, primary, power=None, rest=None):
+    """One measurement: power, warm-up, read, cut. Returns the payload or None.
+
+    power: the INA260 (power.py) or None. rest: its reading taken before this
+    cycle began, while the board waited.
+    """
     values, faults = {}, {}
+    during = None
     bus.power_on()
     try:
         # Never shorter than the slowest sensor: a short warm-up gives values
@@ -90,6 +105,12 @@ def measure_cycle(cfg, bus, specs, temps, primary):
         warm = cfg["warmup_s"]
         print("  [vantar]   %g s uppvarmning" % warm)
         time.sleep(warm)
+        # The sensors are warm and powered: the current the buoy draws while
+        # it measures.
+        if power:
+            during = power.read()
+            if during:
+                print("  [strom]    %.2f V  %.1f mA under matning" % during)
         for spec in specs:
             value, fault = measure.sample(bus, spec, cfg["reads_per_measurement"],
                                           cfg["retries"])
@@ -110,8 +131,20 @@ def measure_cycle(cfg, bus, specs, temps, primary):
         print("  INGEN givare svarade. Ingen matning sparas.")
         return None
     t = measure.iso_utc(time.gmtime())
-    return measure.build_payload(cfg, t, cfg["battery_v"], values, temp,
-                                 temp_d, faults)
+    payload = measure.build_payload(cfg, t, cfg["battery_v"], values, temp,
+                                    temp_d, faults)
+    return add_to_payload(payload, rest, during)
+
+
+NTP_EVERY_S = 24 * 3600
+
+
+def sync_clocks(cfg, clock):
+    """NTP -> the ESP32's clock -> the DS3231. True if NTP answered."""
+    if net.wifi(cfg) and net.sync_clock():
+        clock.from_system()
+        return True
+    return False
 
 
 def flush(buf, cfg):
@@ -138,6 +171,10 @@ def main():
     bus = make_bus(cfg, profile, specs, temps)
     buf = Buffer()
     led = Led(enabled=cfg["led"])
+    power = PowerMonitor(cfg)
+    clock = DS3231(cfg)
+    # The DS3231 first: it has the time even when the network does not.
+    clock.to_system()
     offline = cfg["offline"]
     page = None
     if cfg["web"] and not offline:
@@ -154,7 +191,7 @@ def main():
 
     if offline:
         if not net.clock_valid():
-            # Start the count at a known point, so that power-on is exactly
+            # No DS3231 time either. Start the count at a known point, so that power-on is exactly
             # 2000-01-01 00:00:00 whatever the chip happened to start at.
             import machine
             machine.RTC().datetime((2000, 1, 1, 5, 0, 0, 0, 0))
@@ -162,6 +199,9 @@ def main():
               measure.iso_utc(time.gmtime()))
     else:
         net.wifi(cfg)
+    # Correct the DS3231 from NTP now and then once a day (it drifts a
+    # minute or so a year). Offline there is no NTP: the DS3231 rules.
+    last_ntp = time.time() if not offline and sync_clocks(cfg, clock) else None
     last_send = 0
     while True:
         started = time.time()
@@ -171,12 +211,23 @@ def main():
             # offline, where the time since power-on is honest and is turned
             # into real time afterwards by "kortet.py hamta".
             if not offline and not net.clock_valid():
-                if not (net.wifi(cfg) and net.sync_clock()):
+                if not sync_clocks(cfg, clock):
                     print("  Ingen giltig klocka -- vantar med att mata.")
                     time.sleep(10)
                     continue
+                last_ntp = time.time()
+            elif not offline and (last_ntp is None or
+                                  time.time() - last_ntp >= NTP_EVERY_S):
+                if sync_clocks(cfg, clock):
+                    last_ntp = time.time()
             print("MATNING", measure.iso_utc(time.gmtime()))
-            payload = measure_cycle(cfg, bus, specs, temps, primary)
+            # Read before the cycle starts: what the board drew while it
+            # waited (WiFi on, web page listening).
+            rest = power.read()
+            if rest:
+                print("  [strom]    %.2f V  %.1f mA i vila" % rest)
+            payload = measure_cycle(cfg, bus, specs, temps, primary,
+                                    power, rest)
             if payload:
                 buf.store(payload)              # to disk FIRST (K-03)
                 if page:

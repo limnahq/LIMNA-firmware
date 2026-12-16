@@ -15,6 +15,9 @@ testat mot manualernas ramar, men inte mot riktiga givare.
 
 | Fil | Gör |
 |---|---|
+| `boot.py` | körs före `main.py`. Ansluter WiFi och öppnar WebREPL, så att ny kod kan skickas utan kabel. Se "Uppdatera över WiFi" |
+| `power.py` | strömmätaren INA260 (0x40, SDA 8, SCL 9) på 12 V-matningen: `v`, `ma_vila` och `ma` i nyttolasten (uppgift 10). Saknas den blir fälten bara borta. Stängs av med `"ina260": null` |
+| `ds3231.py` | realtidsklockan DS3231 (0x68, samma I2C-buss, SQW på GPIO 4). Ger ESP32:n tiden vid start utan nätverk och ställs från NTP vid start och en gång per dygn. Larmet på SQW för djupsömn finns men används inte än. Stängs av med `"ds3231": null` |
 | `main.py` | mätcykeln. MicroPython kör den vid strömpåslag |
 | `measure.py` | avkodning, median av tre, flaggor, nyttolast, larmgränser (F-12) |
 | `buffer.py` | en fil per dygn i `matningar/`, markeras skickad först när brokern bekräftat (K-03) |
@@ -45,6 +48,25 @@ läser givarna genom kortet. Den läser fillistan ur Makefile.
 
 Allt annat har standardvärden i `main.py` (`DEFAULTS`). `"bus": "rtu"` byter
 till den riktiga bussen när RS485-modulen sitter på plats.
+
+**Uppdatera över WiFi.** En gång med kabeln: `python kortet.py webrepl`.
+Den frågar efter ett lösenord (4–9 tecken), lägger det i `webrepl_cfg.py`
+**bara på kortet**, och lägger in `boot.py`. Därefter, utan kabel, med datorn
+på samma WiFi som kortet:
+
+    python kortet.py wifi              kortet hittas som limna.local
+    python kortet.py wifi 172.20.10.2  om namnet inte hittas
+
+Den stoppar `main.py`, skickar samma filer som `kopiera` och startar om
+kortet. Att tänka på:
+
+- WebREPL är **okrypterat**, även lösenordet. Det duger på vår egen hotspot
+  under prototypen, inte för en boj ute hos en bonde (K-02).
+- `boot.py` startar WebREPL innan `main.py` körs och importerar inget av
+  firmwarens egna filer. Ett fel i `main.py` stänger alltså inte vägen in.
+  Ett fel i `boot.py` kan göra det, och då behövs kabeln igen.
+- När djupsömnen kommer (steg 4) är kortet för det mesta inte vaket och
+  på WiFi. Då behövs ett annat sätt, se "Utanför det första bygget".
 
 **Saknas än** (steg 4): djupsömn och RTC-minne, batteri-ADC, MOSFET för
 railen, watchdog och kontrollen av fastfrusna värden. Kortet är vaket hela
