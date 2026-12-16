@@ -236,5 +236,49 @@ class SimulatedSensors(unittest.TestCase):
                          ["ph 9.4 over 9.0"])
 
 
+class FakeWLAN:
+    """The ESP32 radio: connect() on top of a running attempt is an error."""
+    def __init__(self):
+        self.trying = False
+        self.broken = False
+
+    def active(self, on=None):
+        if on is False:
+            self.trying = self.broken = False
+
+    def isconnected(self):
+        return False
+
+    def disconnect(self):
+        self.trying = False
+
+    def connect(self, ssid, password):
+        if self.trying or self.broken:
+            raise OSError("Wifi Internal State Error")
+        self.trying = True
+
+
+class Wifi(unittest.TestCase):
+    CFG = {"wifi": {"ssid": "x", "password": "y"}}
+
+    def setUp(self):
+        import types
+        self.radio = FakeWLAN()
+        sys.modules["network"] = types.SimpleNamespace(
+            WLAN=lambda _: self.radio, STA_IF=0)
+        self.addCleanup(sys.modules.pop, "network")
+
+    def test_second_attempt_does_not_raise(self):
+        import net
+        self.assertFalse(net.wifi(self.CFG, timeout_s=0))
+        self.assertFalse(net.wifi(self.CFG, timeout_s=0))
+
+    def test_chip_error_means_not_connected_and_resets_the_radio(self):
+        import net
+        self.radio.broken = True
+        self.assertFalse(net.wifi(self.CFG, timeout_s=0))
+        self.assertFalse(self.radio.broken)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -14,6 +14,8 @@ Credentials live in config.json on the board, which is never committed.
 
 import time
 
+SEND_TIMEOUT_S = 20
+
 
 def wifi(cfg, timeout_s=15):
     """Connect if not already connected. Returns True when connected."""
@@ -27,7 +29,20 @@ def wifi(cfg, timeout_s=15):
     w.active(True)
     if w.isconnected():
         return True
-    w.connect(cfg["wifi"]["ssid"], cfg["wifi"]["password"])
+    # A failed attempt goes on in the background, and connect() on top of it
+    # raises "Wifi Internal State Error". So stop the old attempt first, and
+    # treat an error from the chip as what it is: no connection this time.
+    # It must not reach main.py, where it would cost the whole cycle.
+    try:
+        w.disconnect()
+    except OSError:
+        pass
+    try:
+        w.connect(cfg["wifi"]["ssid"], cfg["wifi"]["password"])
+    except OSError as exc:
+        print("  [wifi]     fel:", exc)
+        w.active(False)                     # restarts the radio next time
+        return False
     start = time.time()
     while time.time() - start < timeout_s:
         if w.isconnected():
@@ -54,6 +69,26 @@ def sync_clock():
         return False
 
 
+class NamedTLS:
+    """TLS that checks the server against a fixed name in its certificate.
+
+    The certificate is issued by our own CA to a name, not to an address. The
+    server can then move, from a laptop on a hotspot to a machine on the
+    internet, and the board still knows that it is the right one.
+    """
+
+    def __init__(self, ca_file, name):
+        import ssl
+        self.name = name
+        self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        self.ctx.verify_mode = ssl.CERT_REQUIRED
+        with open(ca_file, "rb") as fh:
+            self.ctx.load_verify_locations(cadata=fh.read())
+
+    def wrap_socket(self, sock, server_hostname=None):
+        return self.ctx.wrap_socket(sock, server_hostname=self.name)
+
+
 def send(lines, cfg):
     """Publish each line with QoS 1. Returns how many the broker confirmed.
 
@@ -61,14 +96,23 @@ def send(lines, cfg):
     that returns without an exception has been confirmed. The first failure
     stops the batch: what was confirmed stays confirmed, the rest waits for
     the next cycle.
+
+    With "tls" in the mqtt settings the connection is encrypted (K-02):
+        "tls": {"ca": "ca.der", "name": "limna-mqtt"}
     """
     from umqtt.simple import MQTTClient
     m = cfg["mqtt"]
-    client = MQTTClient("limna-" + cfg["buoy_id"], m["host"],
-                        port=m.get("port", 1883))
     confirmed = 0
+    client = None
     try:
-        client.connect()
+        tls = m.get("tls")
+        client = MQTTClient("limna-" + cfg["buoy_id"], m["host"],
+                            port=m.get("port", 8883 if tls else 1883),
+                            user=m.get("user"), password=m.get("password"),
+                            ssl=NamedTLS(tls["ca"], tls["name"]) if tls else None)
+        # Without a time limit, a server that disappears in the middle of a
+        # send would stop the board for good.
+        client.connect(timeout=SEND_TIMEOUT_S)
         for line in lines:
             client.publish(m["topic"], line, qos=1)
             confirmed += 1
