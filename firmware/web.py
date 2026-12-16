@@ -24,6 +24,9 @@ COLUMNS = (
     ("turb", "Grumlighet", "NTU"),
     ("temp", "Temp", "°C"),
     ("temp_d", "Temp-skillnad", "°C"),
+    ("v", "Spänning", "V"),             # INA260, power.py
+    ("ma", "Ström", "mA"),
+    ("ma_vila", "Ström vila", "mA"),
 )
 
 

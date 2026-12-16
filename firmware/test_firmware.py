@@ -280,5 +280,67 @@ class Wifi(unittest.TestCase):
         self.assertFalse(self.radio.broken)
 
 
+class PowerMonitor(unittest.TestCase):
+    """The INA260 (power.py). Register values from the datasheet's scale:
+    1.25 mA and 1.25 mV per bit."""
+
+    def test_current_and_voltage(self):
+        import power
+        self.assertEqual(power.decode_current_ma(46), 57.5)      # 2026-12-16
+        self.assertEqual(power.decode_voltage_v(9712), 12.14)
+
+    def test_reverse_current_is_negative(self):
+        import power
+        self.assertEqual(power.decode_current_ma(0xFFFF), -1.25)
+
+    def test_fields_in_payload(self):
+        import power
+        p = power.add_to_payload({"ph": 7.9}, (12.15, 56.3), (12.09, 84.0))
+        self.assertEqual(p, {"ph": 7.9, "v": 12.09, "ma": 84.0,
+                             "ma_vila": 56.3})
+
+    def test_missing_monitor_leaves_payload_alone(self):
+        import power
+        self.assertEqual(power.add_to_payload({"ph": 7.9}, None, None),
+                         {"ph": 7.9})
+
+    def test_monitor_turned_off_in_config(self):
+        import power
+        self.assertIsNone(power.PowerMonitor({"ina260": None}).read())
+
+
+class RealTimeClock(unittest.TestCase):
+    """The DS3231 (ds3231.py). BCD registers, as in the datasheet."""
+
+    def test_bcd(self):
+        import ds3231
+        self.assertEqual(ds3231.bcd_to_dec(0x59), 59)
+        self.assertEqual(ds3231.dec_to_bcd(59), 0x59)
+
+    def test_time_round_trip(self):
+        import ds3231
+        tm = (2026, 12, 16, 21, 5, 9, 2)        # a Wednesday, gmtime style
+        raw = ds3231.encode_time(tm)
+        self.assertEqual(raw, bytes([0x09, 0x05, 0x21, 3, 0x16, 0x12, 0x26]))
+        self.assertEqual(ds3231.decode_time(raw), tm)
+
+    def test_lost_time_is_not_plausible(self):
+        import ds3231
+        # After a dead coin cell the chip restarts at 2000-01-01.
+        tm = ds3231.decode_time(bytes([0, 0, 0, 1, 1, 1, 0]))
+        self.assertFalse(ds3231.plausible(tm))
+
+    def test_alarm_ignores_hour_and_day(self):
+        import ds3231
+        self.assertEqual(ds3231.encode_alarm1(30), bytes([0, 0x30, 0x80, 0x80]))
+
+    def test_clock_turned_off_in_config(self):
+        import ds3231
+        clock = ds3231.DS3231({"ds3231": None})
+        self.assertIsNone(clock.read())
+        self.assertFalse(clock.to_system())
+        self.assertFalse(clock.set_alarm(0))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
