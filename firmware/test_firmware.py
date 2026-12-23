@@ -11,10 +11,12 @@ the manufacturer -- not just with itself.
     cd firmware && python3 -m unittest -v test_firmware
 """
 
+import json
 import os
 import shutil
 import sys
 import tempfile
+import types
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -24,6 +26,8 @@ sys.path.insert(0, os.path.join(HERE, os.pardir, "delad"))
 import sensor_profiles                                  # noqa: E402
 import modbus                                           # noqa: E402
 import measure                                          # noqa: E402
+import main                                             # noqa: E402
+import net                                              # noqa: E402
 from buffer import Buffer                               # noqa: E402
 from fakebus import FakeBus                             # noqa: E402
 
@@ -126,9 +130,144 @@ class Buffering(unittest.TestCase):
         self.assertEqual([json_n(e) for e in again.unsent()], [2])
 
 
+    def _append(self, name, data):
+        with open(os.path.join(self.buf.root, name), "ab") as fh:
+            fh.write(data)
+
+    def test_half_line_from_a_power_cut_costs_only_itself(self):
+        self._store("2026-11-23T10:00:00+00:00", 1)
+        self._append("20261123.jsonl", b'{"t": "2026-11-23T10:0')
+        self._store("2026-11-23T10:02:00+00:00", 3)
+        self.assertEqual([json_n(e) for e in self.buf.unsent()], [1, 3])
+        self.assertEqual(self.buf.pending(), 2)
+        self.buf.mark_sent(self.buf.unsent())
+        self.assertEqual(self.buf.pending(), 0)
+
+    def test_damaged_bytes_do_not_block_the_queue(self):
+        self._append("20261122.jsonl", b"\xff\xfe\x00\x00\n")
+        self._store("2026-11-23T10:00:00+00:00", 1)
+        self.assertEqual([json_n(e) for e in self.buf.unsent()], [1])
+
+    def test_power_cut_while_the_pointer_is_written(self):
+        for i in range(3):
+            self._store("2026-11-23T10:0%d:00+00:00" % i, i)
+        self.buf.mark_sent(self.buf.unsent()[:2])
+        # Cut in the middle of the new pointer: the old one still counts.
+        self._append("sent.tmp", b'{"file": "2026')
+        self.assertEqual([json_n(e) for e in self.buf.unsent()], [2])
+        # Cut after the old one was removed: the new one counts.
+        os.remove(os.path.join(self.buf.root, "sent.tmp"))
+        os.rename(os.path.join(self.buf.root, "sent.json"),
+                  os.path.join(self.buf.root, "sent.tmp"))
+        self.assertEqual([json_n(e) for e in self.buf.unsent()], [2])
+
+
 def json_n(entry):
-    import json
     return json.loads(entry[2])["n"]
+
+
+class FakeBroker:
+    """umqtt.simple as far as net.send() can tell, broker included.
+
+    Two habits of the real library are copied, because both have bitten:
+    the packet length is len(msg), characters if msg is a str, and the
+    timeout is switched off again after every answer.
+    """
+
+    silent_after = None                  # stop answering after this many
+    received = []
+
+    def __init__(self, client_id, host, port):
+        self.sock = self
+        self.timeout = None
+
+    def settimeout(self, seconds):
+        self.timeout = seconds
+
+    def connect(self, clean_session=True, timeout=None):
+        self.timeout = timeout
+
+    def publish(self, topic, msg, qos=0):
+        cls = FakeBroker
+        if cls.silent_after is not None and len(cls.received) >= cls.silent_after:
+            if self.timeout is None:
+                raise AssertionError("would have waited for ever")
+            raise OSError("ETIMEDOUT")
+        data = msg if isinstance(msg, bytes) else msg.encode()
+        cls.received.append(json.loads(data[:len(msg)]))
+        self.timeout = None
+
+    def disconnect(self):
+        pass
+
+
+class Sending(unittest.TestCase):
+    CFG = {"buoy_id": "X", "send_budget_s": 20,
+           "mqtt": {"host": "h", "topic": "t"}}
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.buf = Buffer(os.path.join(self.dir, "matningar"))
+        FakeBroker.silent_after, FakeBroker.received = None, []
+        umqtt = types.ModuleType("umqtt")
+        umqtt.simple = types.ModuleType("umqtt.simple")
+        umqtt.simple.MQTTClient = FakeBroker
+        sys.modules["umqtt"] = umqtt
+        sys.modules["umqtt.simple"] = umqtt.simple
+        self.old = net.wifi, net.sync_clock, net._last_sync
+        self.syncs = 0
+        net.wifi = lambda cfg: True
+        net.sync_clock = self._sync
+
+    def _sync(self):
+        self.syncs += 1
+        net._last_sync = net.time.time()
+
+    def tearDown(self):
+        net.wifi, net.sync_clock, net._last_sync = self.old
+        del sys.modules["umqtt"], sys.modules["umqtt.simple"]
+        shutil.rmtree(self.dir)
+
+    def _store(self, count, name="damm"):
+        for i in range(count):
+            self.buf.store({"t": "2026-11-23T10:00:00+00:00", "n": i,
+                            "namn": name})
+
+    def test_swedish_letters_in_the_name_arrive_whole(self):
+        # MicroPython writes the letters as they are; Python escapes them.
+        with open(os.path.join(self.buf.root, "20261123.jsonl"), "wb") as fh:
+            fh.write('{"namn": "Södra dammen på Åkern"}\n'.encode())
+        self.assertEqual(main.flush(self.buf, self.CFG), 1)
+        self.assertEqual(FakeBroker.received[0]["namn"], "Södra dammen på Åkern")
+
+    def test_a_long_queue_empties_in_one_window(self):
+        self._store(230)
+        self.assertEqual(main.flush(self.buf, self.CFG), 230)
+        self.assertEqual([m["n"] for m in FakeBroker.received],
+                         list(range(230)))
+        self.assertEqual(self.buf.pending(), 0)
+
+    def test_time_budget_stops_the_queue(self):
+        self._store(230)
+        self.assertEqual(main.flush(self.buf, dict(self.CFG, send_budget_s=0)),
+                         50)
+
+    def test_silent_broker_times_out_and_nothing_is_lost(self):
+        self._store(80)
+        FakeBroker.silent_after = 60
+        self.assertEqual(main.flush(self.buf, self.CFG), 60)
+        self.assertEqual(self.buf.pending(), 20)
+
+    def test_clock_is_set_once_a_day(self):
+        net._last_sync = None
+        for _ in range(3):
+            self._store(1)
+            main.flush(self.buf, self.CFG)
+        self.assertEqual(self.syncs, 1)
+        net._last_sync -= net.CLOCK_SYNC_S
+        self._store(1)
+        main.flush(self.buf, self.CFG)
+        self.assertEqual(self.syncs, 2)
 
 
 class SimulatedSensors(unittest.TestCase):

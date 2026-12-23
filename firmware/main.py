@@ -38,6 +38,7 @@ DEFAULTS = {
     "bus": "fake",                     # "fake" until the RS485 module is here
     "measure_interval_s": 60,
     "send_interval_s": 120,
+    "send_budget_s": 20,               # start no new batch after this long
     "warmup_s": 30,
     "retries": 3,
     "reads_per_measurement": 3,
@@ -109,17 +110,31 @@ def measure_cycle(cfg, bus, specs, temps, primary):
 
 
 def flush(buf, cfg):
-    """Send what is waiting. Only confirmed lines are marked as sent."""
+    """Send what is waiting. Only confirmed lines are marked as sent.
+
+    Fifty lines at a time, and more batches as long as every line is
+    confirmed and there is time left. With one batch per window, the queue
+    from a long outage took days to empty.
+    """
     entries = buf.unsent()
     if not entries:
         return 0
     if not net.wifi(cfg):
         return 0
-    confirmed = net.send([line for _, _, line in entries], cfg)
-    buf.mark_sent(entries[:confirmed])
-    print("  [sandning] %d av %d skickade, %d vantar" %
-          (confirmed, len(entries), buf.pending()))
-    return confirmed
+    if net.clock_due():
+        net.sync_clock()                # the link is up anyway
+    total = 0
+    started = time.time()
+    while entries:
+        confirmed = net.send([line for _, _, line in entries], cfg)
+        buf.mark_sent(entries[:confirmed])
+        total += confirmed
+        if (confirmed < len(entries)
+                or time.time() - started >= cfg["send_budget_s"]):
+            break
+        entries = buf.unsent()
+    print("  [sandning] %d skickade, %d vantar" % (total, buf.pending()))
+    return total
 
 
 def main():
@@ -139,9 +154,13 @@ def main():
     print("  Buss          %s" % cfg["bus"])
     print("  Intervall     matning %d s, sandning %d s" %
           (cfg["measure_interval_s"], cfg["send_interval_s"]))
-    print("  Buffert       %d vantar" % buf.pending())
-
-    net.wifi(cfg)
+    try:
+        print("  Buffert       %d vantar" % buf.pending())
+        net.wifi(cfg)
+    except Exception as exc:
+        # Measuring must start even if this fails (EL-05).
+        print("  OVANTAT FEL vid start:")
+        sys.print_exception(exc)
     last_send = 0
     while True:
         started = time.time()
@@ -175,9 +194,21 @@ def main():
             # EL-05: log it, and try again next cycle.
             print("  OVANTAT FEL:")
             sys.print_exception(exc)
-        wait = max(0, cfg["measure_interval_s"] - (time.time() - started))
+        # Never longer than one interval, even if NTP just moved the clock.
+        wait = cfg["measure_interval_s"] - (time.time() - started)
+        wait = min(cfg["measure_interval_s"], max(0, wait))
         print("  [sover]    %d s\n" % wait)
         led.cycle(wait)                 # red, green, blue while waiting
 
 
-main()
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        # EL-05: nothing left to try but a restart. The pause leaves time to
+        # stop it with Ctrl+C from the laptop.
+        print("PROGRAMMET STANNADE, startar om om 30 s:")
+        sys.print_exception(exc)
+        time.sleep(30)
+        import machine
+        machine.reset()

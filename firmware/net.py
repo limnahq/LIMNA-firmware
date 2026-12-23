@@ -14,6 +14,11 @@ Credentials live in config.json on the board, which is never committed.
 
 import time
 
+MQTT_TIMEOUT_S = 10          # longest wait for one answer from the broker
+CLOCK_SYNC_S = 24 * 3600     # the board's clock drifts, so set it once a day
+
+_last_sync = None            # time.time() when NTP last set the clock
+
 
 def wifi(cfg, timeout_s=15):
     """Connect if not already connected. Returns True when connected."""
@@ -38,10 +43,17 @@ def clock_valid():
     return time.gmtime()[0] >= 2025
 
 
+def clock_due():
+    """True when the clock has not been set since start, or not for a day."""
+    return _last_sync is None or time.time() - _last_sync >= CLOCK_SYNC_S
+
+
 def sync_clock():
+    global _last_sync
     try:
         import ntptime
         ntptime.settime()
+        _last_sync = time.time()
         print("  [klocka]   stalld via NTP")
         return True
     except Exception as exc:
@@ -56,6 +68,13 @@ def send(lines, cfg):
     that returns without an exception has been confirmed. The first failure
     stops the batch: what was confirmed stays confirmed, the rest waits for
     the next cycle.
+
+    The lines must be bytes. umqtt counts characters in a str but sends
+    bytes, so a Swedish letter in the buoy's name made every packet too
+    short and the broker could not read it.
+
+    A broker that stops answering gets MQTT_TIMEOUT_S. umqtt turns the
+    timeout off again after each answer, so it is set before every line.
     """
     from umqtt.simple import MQTTClient
     m = cfg["mqtt"]
@@ -63,8 +82,9 @@ def send(lines, cfg):
                         port=m.get("port", 1883))
     confirmed = 0
     try:
-        client.connect()
+        client.connect(timeout=MQTT_TIMEOUT_S)
         for line in lines:
+            client.sock.settimeout(MQTT_TIMEOUT_S)
             client.publish(m["topic"], line, qos=1)
             confirmed += 1
     except Exception as exc:

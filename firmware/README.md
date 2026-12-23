@@ -41,6 +41,19 @@ MicroPython sedan den fick en ersättning för `os.path`.
 Allt annat har standardvärden i `main.py` (`DEFAULTS`). `"bus": "rtu"` byter
 till den riktiga bussen när RS485-modulen sitter på plats.
 
+**Vad bojen gör när något går fel:**
+
+| Händelse | Då gör bojen |
+|---|---|
+| Långt avbrott | Skickar kön i omgångar om 50 tills den är tom, men börjar ingen ny omgång efter `send_budget_s` (20 s) |
+| Servern slutar svara | Ger upp efter 10 s (`MQTT_TIMEOUT_S` i `net.py`) och försöker igen nästa gång |
+| Strömmen bryts mitt i en skrivning | Bara den avbrutna mätningen går förlorad. Vad som redan skickats är kvar |
+| Klockan driver | Ställs med NTP vid start och sedan en gång per dygn, när bojen ändå skickar |
+| Programmet stannar av ett fel | Startar om kortet efter 30 s |
+
+Provat med tester på laptopen, **ännu inte på kortet**. Hänger sig själva
+kretsen hjälper bara en watchdog, som kommer i steg 4.
+
 **Saknas än** (steg 4): djupsömn och RTC-minne, batteri-ADC, MOSFET för
 railen, watchdog och kontrollen av fastfrusna värden. Kortet är vaket hela
 tiden och drar full ström.
