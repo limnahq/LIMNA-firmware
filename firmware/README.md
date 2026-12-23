@@ -9,11 +9,15 @@ mot simulerade givare. Firmwaren är samma logik flyttad till en ESP32.
 **Steg 2 kör på kortet, med simulerade givare.** Kortet mäter varje minut,
 sparar i sitt eget minne, skickar över WiFi till Mosquitto på laptopen och
 syns i Grafana som bojen `LIMNA-ESP32`. Det startar av sig självt vid
-strömpåslag. Steg 1 väntar på RS485-modulen: Modbus-lagret är skrivet och
+strömpåslag. RS485-modulen är hemma (2026-11-30) men inte inkopplad och provad
+än, så steg 1 återstår: Modbus-lagret är skrivet och
 testat mot manualernas ramar, men inte mot riktiga givare.
 
 | Fil | Gör |
 |---|---|
+| `boot.py` | körs före `main.py`. Ansluter WiFi och öppnar WebREPL, så att ny kod kan skickas utan kabel. Se "Uppdatera över WiFi" |
+| `power.py` | strömmätaren INA260 (0x40, SDA 8, SCL 9) på 12 V-matningen: `v`, `ma_vila` och `ma` i nyttolasten (uppgift 10). Saknas den blir fälten bara borta. Stängs av med `"ina260": null` |
+| `ds3231.py` | realtidsklockan DS3231 (0x68, samma I2C-buss, SQW på GPIO 4). Ger ESP32:n tiden vid start utan nätverk och ställs från NTP vid start och en gång per dygn. Larmet på SQW för djupsömn finns men används inte än. Stängs av med `"ds3231": null` |
 | `main.py` | mätcykeln. MicroPython kör den vid strömpåslag |
 | `measure.py` | avkodning, median av tre, flaggor, nyttolast, larmgränser (F-12) |
 | `buffer.py` | en fil per dygn i `matningar/`, markeras skickad först när brokern bekräftat (K-03) |
@@ -28,6 +32,10 @@ MicroPython sedan den fick en ersättning för `os.path`.
 
     make fwtest      testerna, på laptopen
     make esp32       kopiera allt till kortet och starta om det
+
+På Windows, där `make` saknas, gör `laptop/kortet.py` motsvarande arbete:
+flashar, kopierar, skriver `config.json`, byter grumlighetsgivarens adress och
+läser givarna genom kortet. Den läser fillistan ur Makefile.
 
 `config.json` på kortet har WiFi och MQTT och versionshanteras **aldrig**:
 
@@ -46,13 +54,31 @@ till den riktiga bussen när RS485-modulen sitter på plats.
 | Händelse | Då gör bojen |
 |---|---|
 | Långt avbrott | Skickar kön i omgångar om 50 tills den är tom, men börjar ingen ny omgång efter `send_budget_s` (20 s) |
-| Servern slutar svara | Ger upp efter 10 s (`MQTT_TIMEOUT_S` i `net.py`) och försöker igen nästa gång |
+| Servern slutar svara | Ger upp efter 20 s (`SEND_TIMEOUT_S` i `net.py`) och försöker igen nästa gång |
 | Strömmen bryts mitt i en skrivning | Bara den avbrutna mätningen går förlorad. Vad som redan skickats är kvar |
-| Klockan driver | Ställs med NTP vid start och sedan en gång per dygn, när bojen ändå skickar |
 | Programmet stannar av ett fel | Startar om kortet efter 30 s |
 
 Provat med tester på laptopen, **ännu inte på kortet**. Hänger sig själva
 kretsen hjälper bara en watchdog, som kommer i steg 4.
+
+**Uppdatera över WiFi.** En gång med kabeln: `python kortet.py webrepl`.
+Den frågar efter ett lösenord (4–9 tecken), lägger det i `webrepl_cfg.py`
+**bara på kortet**, och lägger in `boot.py`. Därefter, utan kabel, med datorn
+på samma WiFi som kortet:
+
+    python kortet.py wifi              kortet hittas som limna.local
+    python kortet.py wifi 172.20.10.2  om namnet inte hittas
+
+Den stoppar `main.py`, skickar samma filer som `kopiera` och startar om
+kortet. Att tänka på:
+
+- WebREPL är **okrypterat**, även lösenordet. Det duger på vår egen hotspot
+  under prototypen, inte för en boj ute hos en bonde (K-02).
+- `boot.py` startar WebREPL innan `main.py` körs och importerar inget av
+  firmwarens egna filer. Ett fel i `main.py` stänger alltså inte vägen in.
+  Ett fel i `boot.py` kan göra det, och då behövs kabeln igen.
+- När djupsömnen kommer (steg 4) är kortet för det mesta inte vaket och
+  på WiFi. Då behövs ett annat sätt, se "Utanför det första bygget".
 
 **Saknas än** (steg 4): djupsömn och RTC-minne, batteri-ADC, MOSFET för
 railen, watchdog och kontrollen av fastfrusna värden. Kortet är vaket hela
@@ -112,7 +138,7 @@ inte av processorn.
 | Del | Val |
 |---|---|
 | Styrkort | Waveshare ESP32-S3-DEV-KIT-N32R16V-M (ESP32-S3-WROOM-2-N32R16V: 32 MB **oktal** flash och 16 MB oktal PSRAM, båda 1,8 V). Avläst med `esptool flash-id` 2026-11-23 |
-| RS485 | SP3485-modul, 3,3 V, separata DE- och RE-pinnar |
+| RS485 | SP3485-modul, 3,3 V, DE och RE sammankopplade i ett stift, RSE. Kontrollmät, se under pinnarna |
 | pH/ORP-givare | Seeed S-pH&ORP-01A, adress 1 |
 | Grumlighetsgivare | Seeed S-DTS210-01, adress 2 |
 | Matning givare | 12 V **reglerat**, separat från styrkortet, gemensam jord. Grumlighetsgivaren kräver 12–24 V och klarar inte ett batteri som sjunkit under 12 V |
@@ -123,11 +149,17 @@ inte av processorn.
 |---|---|---|
 | GPIO 17 | RS485 DI | UART1 TX |
 | GPIO 18 | RS485 RO | UART1 RX |
-| GPIO 16 | RS485 DE | hög = sända |
-| GPIO 15 | RS485 RE | låg = ta emot (aktivt låg). Styrs ihop med DE |
+| GPIO 16 | RS485 RSE | hög = sända, låg = ta emot |
+| GPIO 15 | okopplad | RE på en modul med separata DE och RE. Firmwaren styr den ihop med GPIO 16 |
 | 3V3 / GND | RS485 VCC / GND | |
 | GPIO 4 | spänningsdelare från batteriet | ADC1. Steg 4 |
 | GPIO 5 | MOSFET för sensorrailen | Steg 4 |
+
+Koppla aldrig både GPIO 15 och GPIO 16 till RSE. De växlar inte i exakt samma
+ögonblick, så utgångarna skulle kortvarigt motverka varandra. Kontrollera med
+multimeter på strömlös modul att RSE har kontakt med både RE (ben 2) och DE
+(ben 3) på SP3485. Har modulen i stället separata stift kopplas DE till
+GPIO 16 och RE till GPIO 15. Koden är densamma i båda fallen.
 
 Undvik GPIO 0, 3, 45 och 46 (startläge), 19 och 20 (USB), 35–37 (PSRAM) och
 43–44 (seriekonsolen). Batterispänningen ska mätas på ADC1, alltså GPIO 1–10,
@@ -174,8 +206,8 @@ Firmwaren behöver bara två funktioner: **0x03** (läs register) och **0x06**
 
 - bygg ramen: adress, funktion, startregister, antal, CRC16 (Modbus,
   polynom 0xA001, startvärde 0xFFFF, låg byte först)
-- DE och RE höga, skriv ramen på UART, vänta tills den är skickad
-  (`uart.flush()`), DE och RE låga
+- RSE (DE och RE) hög, skriv ramen på UART, vänta tills den är skickad
+  (`uart.flush()`), RSE låg
 - läs svaret med timeout, kontrollera adress, funktionskod och CRC
 - ett felsvar (funktionskod + 0x80) är ett fel, inte ett värde
 

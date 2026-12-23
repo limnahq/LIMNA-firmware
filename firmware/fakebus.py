@@ -1,5 +1,5 @@
 """
-LIMNA firmware - simulated sensors on the board, until the RS485 module comes.
+LIMNA firmware - simulated sensors on the board, until the RS485 bus is wired up.
 
 FakeBus has the same read() as the real RTUBus, so main.py cannot tell them
 apart. Which one is used is "bus" in config.json: "fake" or "rtu".

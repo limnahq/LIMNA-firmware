@@ -93,6 +93,72 @@ class ManualFrames(unittest.TestCase):
             modbus.parse_read_reply(1, frame + bytes([crc & 0xFF, crc >> 8]), 1)
 
 
+class StrayBytes(unittest.TestCase):
+    """Byte for byte what the real bus delivered on 2026-12-09, with only the
+    turbidity sensor connected, at its factory address 50."""
+
+    def test_reply_found_behind_stray_bytes(self):
+        request = modbus.read_frame(50, 0x0101)
+        for received in ("1A 01 01 00 32 03 02 27 14 A7 BF",
+                         "F5 32 03 02 27 14 A7 BF",
+                         "32 03 02 27 14 A7 BF"):
+            reply = modbus.find_reply(hexbytes(received), request, 7)
+            self.assertEqual(modbus.parse_read_reply(50, reply, 1), [10004])
+
+    def test_reply_not_complete_yet(self):
+        request = modbus.read_frame(50, 0x0101)
+        self.assertIsNone(modbus.find_reply(hexbytes("1A 01 01 00 32 03 02"),
+                                            request, 7))
+
+    def test_noise_on_an_empty_address_is_silence(self):
+        # Addresses 1 and 2 had no sensor, only echoes of the request.
+        for unit, received in ((1, "34 01 00"), (1, "05 01 00 01 D4"),
+                               (2, "01 00"), (2, "68 00")):
+            request = modbus.read_frame(unit, 0x0101)
+            self.assertIsNone(modbus.find_reply(hexbytes(received), request, 7))
+            self.assertEqual(modbus.reply_start(hexbytes(received), request),
+                             b"")
+
+    def test_damaged_reply_is_still_an_error(self):
+        request = modbus.read_frame(50, 0x0101)
+        damaged = hexbytes("F5 32 03 02 27 14 A7 00")
+        self.assertIsNone(modbus.find_reply(damaged, request, 7))
+        with self.assertRaises(modbus.ModbusError):
+            modbus.parse_read_reply(50, modbus.reply_start(damaged, request), 1)
+
+    def test_exception_reply_found_behind_stray_bytes(self):
+        request = modbus.read_frame(1, 0x0101)
+        frame = bytes([1, 0x83, 0x02])
+        crc = modbus.crc16(frame)
+        received = bytes([0x34]) + frame + bytes([crc & 0xFF, crc >> 8])
+        with self.assertRaises(modbus.ModbusError):
+            modbus.parse_read_reply(1, modbus.find_reply(received, request, 7), 1)
+
+
+class WebPage(unittest.TestCase):
+    def test_page_shows_values_time_and_faults(self):
+        import web
+        rows = [{"t": "2026-12-09T13:05:42+00:00", "ph": 8.1, "orp": 165.0,
+                 "turb": 4.1, "temp": 14.0, "temp_d": 6.3,
+                 "fel": {"turb": "brusig"}}]
+        page = web.render(rows, {"utc_offset_h": 1, "buoy_name": "Test"}, 10)
+        for text in ("14:05:42", "8.1", "165.0", "4.1", "brusig", "6.3",
+                     'content="10"'):
+            self.assertIn(text, page)
+
+    def test_only_the_latest_are_kept(self):
+        import web
+        page = web.WebPage.__new__(web.WebPage)   # no socket on the laptop
+        page.rows, page.keep = [], 5
+        for i in range(8):
+            page.add({"t": str(i)})
+        self.assertEqual([r["t"] for r in page.rows], ["7", "6", "5", "4", "3"])
+
+    def test_empty_page(self):
+        import web
+        self.assertIn("Inga m&auml;tningar", web.render([], {}, 10))
+
+
 class Decoding(unittest.TestCase):
     def test_negative_orp(self):
         self.assertEqual(measure.decode(0xFF83, 10, True), -12.5)
@@ -177,9 +243,14 @@ class FakeBroker:
     silent_after = None                  # stop answering after this many
     received = []
 
-    def __init__(self, client_id, host, port):
-        self.sock = self
+    def __init__(self, client_id, host, port, user=None, password=None,
+                 ssl=None):
+        self.ssl = ssl
         self.timeout = None
+        self.sock = self
+        if ssl:
+            ssl.plain = self
+            self.sock = object()         # like a TLS socket: no settimeout()
 
     def settimeout(self, seconds):
         self.timeout = seconds
@@ -214,17 +285,12 @@ class Sending(unittest.TestCase):
         umqtt.simple.MQTTClient = FakeBroker
         sys.modules["umqtt"] = umqtt
         sys.modules["umqtt.simple"] = umqtt.simple
-        self.old = net.wifi, net.sync_clock, net._last_sync
-        self.syncs = 0
+        self.old = net.wifi, net.NamedTLS
         net.wifi = lambda cfg: True
-        net.sync_clock = self._sync
-
-    def _sync(self):
-        self.syncs += 1
-        net._last_sync = net.time.time()
+        net.NamedTLS = lambda ca, name: types.SimpleNamespace()
 
     def tearDown(self):
-        net.wifi, net.sync_clock, net._last_sync = self.old
+        net.wifi, net.NamedTLS = self.old
         del sys.modules["umqtt"], sys.modules["umqtt.simple"]
         shutil.rmtree(self.dir)
 
@@ -258,16 +324,13 @@ class Sending(unittest.TestCase):
         self.assertEqual(main.flush(self.buf, self.CFG), 60)
         self.assertEqual(self.buf.pending(), 20)
 
-    def test_clock_is_set_once_a_day(self):
-        net._last_sync = None
-        for _ in range(3):
-            self._store(1)
-            main.flush(self.buf, self.CFG)
-        self.assertEqual(self.syncs, 1)
-        net._last_sync -= net.CLOCK_SYNC_S
-        self._store(1)
-        main.flush(self.buf, self.CFG)
-        self.assertEqual(self.syncs, 2)
+    def test_silent_broker_with_encryption(self):
+        self._store(80)
+        FakeBroker.silent_after = 60
+        cfg = dict(self.CFG, mqtt=dict(self.CFG["mqtt"],
+                                       tls={"ca": "ca.der", "name": "n"}))
+        self.assertEqual(main.flush(self.buf, cfg), 60)
+        self.assertEqual(self.buf.pending(), 20)
 
 
 class SimulatedSensors(unittest.TestCase):
@@ -307,6 +370,112 @@ class SimulatedSensors(unittest.TestCase):
         self.assertEqual(measure.urgent(dict(p, ph=9.4),
                                         {"ph": {"low": 6.0, "high": 9.0}}),
                          ["ph 9.4 over 9.0"])
+
+
+class FakeWLAN:
+    """The ESP32 radio: connect() on top of a running attempt is an error."""
+    def __init__(self):
+        self.trying = False
+        self.broken = False
+
+    def active(self, on=None):
+        if on is False:
+            self.trying = self.broken = False
+
+    def isconnected(self):
+        return False
+
+    def disconnect(self):
+        self.trying = False
+
+    def connect(self, ssid, password):
+        if self.trying or self.broken:
+            raise OSError("Wifi Internal State Error")
+        self.trying = True
+
+
+class Wifi(unittest.TestCase):
+    CFG = {"wifi": {"ssid": "x", "password": "y"}}
+
+    def setUp(self):
+        import types
+        self.radio = FakeWLAN()
+        sys.modules["network"] = types.SimpleNamespace(
+            WLAN=lambda _: self.radio, STA_IF=0)
+        self.addCleanup(sys.modules.pop, "network")
+
+    def test_second_attempt_does_not_raise(self):
+        import net
+        self.assertFalse(net.wifi(self.CFG, timeout_s=0))
+        self.assertFalse(net.wifi(self.CFG, timeout_s=0))
+
+    def test_chip_error_means_not_connected_and_resets_the_radio(self):
+        import net
+        self.radio.broken = True
+        self.assertFalse(net.wifi(self.CFG, timeout_s=0))
+        self.assertFalse(self.radio.broken)
+
+
+class PowerMonitor(unittest.TestCase):
+    """The INA260 (power.py). Register values from the datasheet's scale:
+    1.25 mA and 1.25 mV per bit."""
+
+    def test_current_and_voltage(self):
+        import power
+        self.assertEqual(power.decode_current_ma(46), 57.5)      # 2026-12-16
+        self.assertEqual(power.decode_voltage_v(9712), 12.14)
+
+    def test_reverse_current_is_negative(self):
+        import power
+        self.assertEqual(power.decode_current_ma(0xFFFF), -1.25)
+
+    def test_fields_in_payload(self):
+        import power
+        p = power.add_to_payload({"ph": 7.9}, (12.15, 56.3), (12.09, 84.0))
+        self.assertEqual(p, {"ph": 7.9, "v": 12.09, "ma": 84.0,
+                             "ma_vila": 56.3})
+
+    def test_missing_monitor_leaves_payload_alone(self):
+        import power
+        self.assertEqual(power.add_to_payload({"ph": 7.9}, None, None),
+                         {"ph": 7.9})
+
+    def test_monitor_turned_off_in_config(self):
+        import power
+        self.assertIsNone(power.PowerMonitor({"ina260": None}).read())
+
+
+class RealTimeClock(unittest.TestCase):
+    """The DS3231 (ds3231.py). BCD registers, as in the datasheet."""
+
+    def test_bcd(self):
+        import ds3231
+        self.assertEqual(ds3231.bcd_to_dec(0x59), 59)
+        self.assertEqual(ds3231.dec_to_bcd(59), 0x59)
+
+    def test_time_round_trip(self):
+        import ds3231
+        tm = (2026, 12, 16, 21, 5, 9, 2)        # a Wednesday, gmtime style
+        raw = ds3231.encode_time(tm)
+        self.assertEqual(raw, bytes([0x09, 0x05, 0x21, 3, 0x16, 0x12, 0x26]))
+        self.assertEqual(ds3231.decode_time(raw), tm)
+
+    def test_lost_time_is_not_plausible(self):
+        import ds3231
+        # After a dead coin cell the chip restarts at 2000-01-01.
+        tm = ds3231.decode_time(bytes([0, 0, 0, 1, 1, 1, 0]))
+        self.assertFalse(ds3231.plausible(tm))
+
+    def test_alarm_ignores_hour_and_day(self):
+        import ds3231
+        self.assertEqual(ds3231.encode_alarm1(30), bytes([0, 0x30, 0x80, 0x80]))
+
+    def test_clock_turned_off_in_config(self):
+        import ds3231
+        clock = ds3231.DS3231({"ds3231": None})
+        self.assertIsNone(clock.read())
+        self.assertFalse(clock.to_system())
+        self.assertFalse(clock.set_alarm(0))
 
 
 if __name__ == "__main__":
