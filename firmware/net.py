@@ -86,7 +86,13 @@ class NamedTLS:
             self.ctx.load_verify_locations(cadata=fh.read())
 
     def wrap_socket(self, sock, server_hostname=None):
+        self.plain = sock
         return self.ctx.wrap_socket(sock, server_hostname=self.name)
+
+
+def _plain_socket(client):
+    """The socket under the encryption: a TLS socket has no settimeout()."""
+    return client.ssl.plain if client.ssl else client.sock
 
 
 def send(lines, cfg):
@@ -96,6 +102,10 @@ def send(lines, cfg):
     that returns without an exception has been confirmed. The first failure
     stops the batch: what was confirmed stays confirmed, the rest waits for
     the next cycle.
+
+    The lines must be bytes. umqtt counts characters in a str but sends
+    bytes, so a Swedish letter in the buoy's name made every packet too
+    short and the broker could not read it.
 
     With "tls" in the mqtt settings the connection is encrypted (K-02):
         "tls": {"ca": "ca.der", "name": "limna-mqtt"}
@@ -114,6 +124,8 @@ def send(lines, cfg):
         # send would stop the board for good.
         client.connect(timeout=SEND_TIMEOUT_S)
         for line in lines:
+            # umqtt switches the time limit off after every answer.
+            _plain_socket(client).settimeout(SEND_TIMEOUT_S)
             client.publish(m["topic"], line, qos=1)
             confirmed += 1
     except Exception as exc:

@@ -11,6 +11,14 @@ makes that cost a delay instead of data.
     matningar/sent.json       {"file": "20261123.jsonl", "line": 412}
                               everything before that file, and the first 412
                               lines of it, have been confirmed
+    matningar/sent.tmp        only there if the power went while sent.json
+                              was being replaced
+
+A power cut can leave half a line at the end of a file, above all on an SD
+card. The next measurement then starts on a line of its own, and the half
+line is skipped when sending. Files are read one line at a time, as bytes: a
+month of measurements is never held in memory, and damaged bytes in one line
+cannot stop the lines after it.
 
 Today this lives in the board's flash. On the buoy it moves to the SD card,
 and only `root` changes.
@@ -31,6 +39,11 @@ import os
 KEEP_DAYS = 30
 
 
+def _whole(line):
+    """True for a complete measurement, False for what a power cut left."""
+    return line.startswith(b"{") and line.endswith(b"}")
+
+
 class Buffer:
     def __init__(self, root="matningar"):
         self.root = root
@@ -46,49 +59,77 @@ class Buffer:
         return sorted(n for n in os.listdir(self.root) if n.endswith(".jsonl"))
 
     def _pointer(self):
-        try:
-            with open(self._path("sent.json")) as fh:
-                p = json.load(fh)
-            return p["file"], p["line"]
-        except (OSError, ValueError, KeyError):
-            return "", 0                         # nothing sent yet
+        # sent.tmp is only read when sent.json is missing or damaged.
+        for name in ("sent.json", "sent.tmp"):
+            try:
+                with open(self._path(name)) as fh:
+                    p = json.load(fh)
+                return p["file"], p["line"]
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+        return "", 0                             # nothing sent yet
 
-    def _lines(self, name):
-        with open(self._path(name)) as fh:
-            return [line.rstrip("\n") for line in fh if line.strip()]
-
-    def store(self, payload):
-        """Append one measurement. Closed before returning, so it is on disk."""
-        name = payload["t"][:10].replace("-", "") + ".jsonl"
-        with open(self._path(name), "a") as fh:
-            fh.write(json.dumps(payload) + "\n")
-
-    def unsent(self, limit=50):
-        """Up to `limit` (file, line number, text) not yet confirmed, oldest first."""
+    def _unsent_lines(self):
+        """Every whole line not yet confirmed, oldest first, one at a time."""
         sent_file, sent_line = self._pointer()
-        out = []
         for name in self._days():
             if name < sent_file:
                 continue
             start = sent_line if name == sent_file else 0
-            for i, line in enumerate(self._lines(name)):
-                if i < start:
-                    continue
-                out.append((name, i, line))
-                if len(out) >= limit:
-                    return out
+            i = 0
+            with open(self._path(name), "rb") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    if i >= start and _whole(line):
+                        yield name, i, line
+                    i += 1
+
+    def _ends_mid_line(self, path):
+        try:
+            with open(path, "rb") as fh:
+                if fh.seek(0, 2) == 0:
+                    return False                 # empty file
+                fh.seek(-1, 2)
+                return fh.read(1) != b"\n"
+        except OSError:
+            return False                         # first measurement of the day
+
+    def store(self, payload):
+        """Append one measurement. Closed before returning, so it is on disk."""
+        name = payload["t"][:10].replace("-", "") + ".jsonl"
+        path = self._path(name)
+        start = "\n" if self._ends_mid_line(path) else ""
+        with open(path, "a") as fh:
+            fh.write(start + json.dumps(payload) + "\n")
+
+    def unsent(self, limit=50):
+        """Up to `limit` (file, line number, bytes) not yet confirmed, oldest first."""
+        out = []
+        lines = self._unsent_lines()
+        for entry in lines:
+            out.append(entry)
+            if len(out) >= limit:
+                break
+        lines.close()                    # closes the file now, not at some gc
         return out
 
     def mark_sent(self, entries):
-        """Move the pointer past the last confirmed entry."""
+        """Move the pointer past the last confirmed entry.
+
+        Written beside the old pointer and then renamed over it, so a power
+        cut leaves the old one or the new one, never half of one.
+        """
         if not entries:
             return
         name, i, _ = entries[-1]
-        with open(self._path("sent.json"), "w") as fh:
+        with open(self._path("sent.tmp"), "w") as fh:
             json.dump({"file": name, "line": i + 1}, fh)
+        os.rename(self._path("sent.tmp"), self._path("sent.json"))
 
     def pending(self):
-        return len(self.unsent(limit=100000))
+        return sum(1 for _ in self._unsent_lines())
 
     def prune(self):
         """Delete whole days older than KEEP_DAYS, but never unsent ones."""

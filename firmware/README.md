@@ -49,6 +49,18 @@ läser givarna genom kortet. Den läser fillistan ur Makefile.
 Allt annat har standardvärden i `main.py` (`DEFAULTS`). `"bus": "rtu"` byter
 till den riktiga bussen när RS485-modulen sitter på plats.
 
+**Vad bojen gör när något går fel:**
+
+| Händelse | Då gör bojen |
+|---|---|
+| Långt avbrott | Skickar kön i omgångar om 50 tills den är tom, men börjar ingen ny omgång efter `send_budget_s` (20 s) |
+| Servern slutar svara | Ger upp efter 20 s (`SEND_TIMEOUT_S` i `net.py`) och försöker igen nästa gång |
+| Strömmen bryts mitt i en skrivning | Bara den avbrutna mätningen går förlorad. Vad som redan skickats är kvar |
+| Programmet stannar av ett fel | Startar om kortet efter 30 s |
+
+Provat med tester på laptopen, **ännu inte på kortet**. Hänger sig själva
+kretsen hjälper bara en watchdog, som kommer i steg 4.
+
 **Uppdatera över WiFi.** En gång med kabeln: `python kortet.py webrepl`.
 Den frågar efter ett lösenord (4–9 tecken), lägger det i `webrepl_cfg.py`
 **bara på kortet**, och lägger in `boot.py`. Därefter, utan kabel, med datorn
